@@ -53,6 +53,7 @@ class HostSession(PeerSession):
         self._secure = secure_factory() if secure_factory is not None else None
         self._secure_active = False
         self._screen = "ok"  # ok | locked | secure | uac (set by the capture thread)
+        self._screen_detail = ""  # why the lock screen cannot be shown (sent to the viewer)
         self.color: Optional[int] = None  # this viewer's pointer color (multi-user)
         self.direct_info = direct_info
         self.profile = get_profile(quality)
@@ -234,7 +235,7 @@ class HostSession(PeerSession):
                     await self._set_status("unavailable")
                 await asyncio.sleep(0.5)
                 continue
-            await self._set_status(self._screen)
+            await self._set_status(self._screen, self._screen_detail if self._screen == "locked" else "")
             if self._screen == "locked":
                 await asyncio.sleep(0.5)
                 continue
@@ -252,13 +253,17 @@ class HostSession(PeerSession):
             fps = min(self.fps, 10) if self._screen in ("secure", "uac") else self.fps
             await asyncio.sleep(max(0.002, 1.0 / fps - elapsed))
 
-    async def _set_status(self, status: str) -> None:
+    async def _set_status(self, status: str, detail: str = "") -> None:
         """Tell the viewer when the screen cannot be shown (lock screen...)."""
-        if status != self._status:
+        if (status, detail) != (self._status, getattr(self, "_status_detail", "")):
             self._status = status
+            self._status_detail = detail
             if status in ("ok", "secure", "uac"):
                 self._force_full = True  # another desktop: send it whole
-            await self.send_json({"t": "status", "s": status})
+            msg = {"t": "status", "s": status}
+            if detail:
+                msg["d"] = detail
+            await self.send_json(msg)
 
     def _on_ack(self, fid: object) -> None:
         self._in_flight = max(0, self._in_flight - 1)
@@ -276,12 +281,14 @@ class HostSession(PeerSession):
             # lock screen, Ctrl+Alt+Del, UAC: only the SYSTEM helper can see it
             if self._secure is None:
                 self._secure_active, self._screen = False, "locked"
+                self._screen_detail = "assistant système non disponible (version portable ou non Windows)"
                 return None
             try:
                 width, height, raw = self._secure.grab(self.monitor_index)
             except securedesk.SecureDeskError as exc:
-                log.debug("secure desktop: %s", exc)
+                log.warning("secure desktop: %s", exc)
                 self._secure_active, self._screen = False, "locked"
+                self._screen_detail = str(exc)[:200]
                 return None
             self._secure_active, secure = True, True
             self._screen = "uac" if self._secure.state.get("uac") else "secure"

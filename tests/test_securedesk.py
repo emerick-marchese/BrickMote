@@ -92,14 +92,13 @@ def test_agent_refuses_anything_but_input_methods():
     assert keys.calls == []
 
 
-def test_agent_never_answers_a_uac_prompt():
+def test_agent_answers_uac_prompts_too():
     agent, keys, state = make_agent(uac=True)
     reply, _ = agent.handle({"op": "input", "m": "mouse_button", "a": ["left", True, 10, 10]}, b"")
-    assert reply["error"] == "uac" and reply["uac"] is True
-    agent.handle({"op": "input", "m": "release_all", "a": []}, b"")  # releasing is always allowed
-    assert keys.calls == [("release_all",)]
+    assert reply.get("ok") and reply["uac"] is True
+    assert keys.calls == [("mouse_button", "left", True, 10, 10)]
     reply, data = agent.handle({"op": "grab", "index": 1}, b"")
-    assert data, "the prompt can still be seen"
+    assert data, "the prompt is seen"
 
 
 def test_agent_restarts_capture_when_the_desktop_changes():
@@ -183,7 +182,10 @@ def test_windows_pipe_round_trip_with_acl():
     name = sd.pipe_name(session) + "-test"
     agent, keys, _ = make_agent()
     stop = threading.Event()
-    threading.Thread(target=sd.serve_pipe, args=(name, sid, agent, session, stop), daemon=True).start()
+    # owner=None: only SYSTEM may give a pipe to SYSTEM (the real helper does)
+    threading.Thread(
+        target=sd.serve_pipe, args=(name, sid, agent, session, stop), kwargs={"owner": None}, daemon=True
+    ).start()
     import time
 
     error = None
@@ -218,3 +220,34 @@ def test_windows_input_desktop_and_capture():
         pytest.skip(f"capture unavailable here: {reply['error']}")
     assert len(data) == reply["w"] * reply["h"] * 4
     assert np.frombuffer(data, dtype=np.uint8).size == len(data)
+
+
+@windows
+def test_windows_pipe_owner_is_readable_from_the_client():
+    """What made the lock screen fail: a user program cannot open the SYSTEM
+    helper's process, so the client checks the pipe's owner instead."""
+    import ctypes
+    from ctypes import wintypes
+
+    token = wintypes.HANDLE()
+    assert sd.OpenProcessToken(sd.GetCurrentProcess(), 0x0008, ctypes.byref(token))
+    sid = sd.token_user_sid(token)
+    sd.CloseHandle(token)
+    session = sd.current_session_id()
+    name = sd.pipe_name(session) + "-owner"
+    agent, _, _ = make_agent()
+    threading.Thread(
+        target=sd.serve_pipe, args=(name, sid, agent, session, threading.Event()), kwargs={"owner": None}, daemon=True
+    ).start()
+    import time
+
+    handle = None
+    for _ in range(50):
+        handle = sd.CreateFileW(name, sd.CLIENT_ACCESS, 0, None, sd.OPEN_EXISTING, 0, None)
+        if handle not in (None, sd.INVALID_HANDLE):
+            break
+        time.sleep(0.1)
+    assert handle not in (None, sd.INVALID_HANDLE)
+    owner = sd.pipe_owner(handle)
+    sd.CloseHandle(handle)
+    assert owner.startswith("S-1-5-"), owner

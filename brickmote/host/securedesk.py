@@ -15,9 +15,10 @@ the user, so three pieces work together:
 * the **application**, which uses the helper only while the secure desktop
   is shown (``SecureDesktopClient``); everything else stays as it was.
 
-The helper never clicks on a UAC prompt: otherwise any program of the user
-could use it to grant itself administrator rights. The prompt can be seen,
-and must be answered at the computer.
+UAC prompts can be answered remotely too (the owner asked for full control in
+every state of the computer). For an administrator account this is no new
+power: Microsoft does not treat UAC as a security boundary for administrators;
+a standard account still has to type an administrator's password.
 """
 
 from __future__ import annotations
@@ -153,8 +154,6 @@ class DesktopAgent:
             method, args = header.get("m"), header.get("a")
             if method not in INPUT_METHODS or not isinstance(args, list) or len(args) > 5:
                 return {**state, "error": "refused"}, b""
-            if uac and method != "release_all":
-                return {**state, "error": "uac"}, b""  # never answer a UAC prompt remotely
             monitor = header.get("mon")
             if isinstance(monitor, dict) and monitor != self._monitor and _valid_monitor(monitor):
                 self._monitor = dict(monitor)
@@ -303,7 +302,11 @@ if IS_WINDOWS:
     CLIENT_RIGHTS = 0x00120183
     # what the client asks for: read + write data, nothing else (GENERIC_WRITE
     # would include FILE_CREATE_PIPE_INSTANCE, which the pipe never grants)
-    CLIENT_ACCESS = 0x00100083  # FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+    # + READ_CONTROL to check who owns the pipe
+    CLIENT_ACCESS = 0x00120083  # FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
+    SYSTEM_SID = "S-1-5-18"
+    # owners a user program can never give to a pipe it creates
+    TRUSTED_OWNERS = {SYSTEM_SID, "S-1-5-32-544"}  # SYSTEM, Administrators
 
     class SECURITY_ATTRIBUTES(ctypes.Structure):
         _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", wintypes.LPVOID), ("bInheritHandle", wintypes.BOOL)]
@@ -422,8 +425,13 @@ if IS_WINDOWS:
                 pid = wintypes.ULONG()
                 if not GetNamedPipeServerProcessId(h, ctypes.byref(pid)):
                     raise _err("assistant")
-                if not same_program(pid.value):
-                    raise SecureDeskError("le canal n'appartient pas à BrickMote")
+                # The helper runs as SYSTEM: a user program may not open it to
+                # read its path, but it can read who owns the pipe. Only SYSTEM
+                # (our helper) or this very program (tests) is accepted, never
+                # a pipe created by another program of the user.
+                owner = pipe_owner(h)
+                if owner not in TRUSTED_OWNERS and not same_program(pid.value):
+                    raise SecureDeskError(f"le canal n'appartient pas à l'assistant BrickMote ({owner or '?'})")
             except Exception:
                 stream.close()
                 raise
@@ -450,6 +458,27 @@ if IS_WINDOWS:
             if self.handle:
                 CloseHandle(self.handle)
                 self.handle = None
+
+    GetSecurityInfo = _sig(_adv, "GetSecurityInfo", wintypes.DWORD, [
+        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)])
+
+    def pipe_owner(handle) -> str:
+        """SID of the owner of a pipe (S-1-5-18 when created by SYSTEM)."""
+        owner, sd = ctypes.c_void_p(), ctypes.c_void_p()
+        # SE_KERNEL_OBJECT = 6, OWNER_SECURITY_INFORMATION = 1
+        if GetSecurityInfo(handle, 6, 1, ctypes.byref(owner), None, None, None, ctypes.byref(sd)) != 0:
+            return ""
+        try:
+            text = wintypes.LPWSTR()
+            if not owner.value or not ConvertSidToStringSidW(owner.value, ctypes.byref(text)):
+                return ""
+            try:
+                return text.value or ""
+            finally:
+                LocalFree(ctypes.cast(text, ctypes.c_void_p))
+        finally:
+            LocalFree(sd)
 
     def process_image(pid: int) -> str:
         h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -525,9 +554,11 @@ if IS_WINDOWS:
         return sa, sd
 
     def serve_pipe(name: str, user_sid: str, agent: DesktopAgent, session_id: int,
-                   stop: Optional[threading.Event] = None, check_client: Callable[[int], bool] = None) -> None:
+                   stop: Optional[threading.Event] = None, check_client: Callable[[int], bool] = None,
+                   owner: Optional[str] = "SY") -> None:
         """Helper loop: one client at a time, forever (or until ``stop``)."""
-        sddl = f"D:P(A;;GA;;;SY)(A;;0x{CLIENT_RIGHTS:x};;;{user_sid})"
+        # owned by SYSTEM (clients check it), read/write for the session's user only
+        sddl = (f"O:{owner}" if owner else "") + f"D:P(A;;GA;;;SY)(A;;0x{CLIENT_RIGHTS:x};;;{user_sid})"
         check_client = check_client or same_program
         first = True
         while stop is None or not stop.is_set():
@@ -659,8 +690,10 @@ def run_helper(user_sid: str) -> int:
         return 1
     import re
 
-    if not re.fullmatch(r"S-1-5-21(-\d+){3,5}", user_sid or ""):
-        return 2  # only a real user account, never SYSTEM or a group
+    # a real user account (local / Microsoft: S-1-5-21-…, Entra ID: S-1-12-1-…),
+    # never SYSTEM or a group
+    if not re.fullmatch(r"S-1-(5-21|12-1)(-\d+){3,5}", user_sid or ""):
+        return 2
     session = current_session_id()
     agent = DesktopAgent()
     try:

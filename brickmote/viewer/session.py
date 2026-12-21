@@ -62,7 +62,9 @@ class ViewerSession(PeerSession):
         elif t == "status":
             status = msg.get("s")
             if status in ("ok", "locked", "unavailable", "secure", "uac"):
-                self.events.on_status(self, status)
+                detail = msg.get("d") if isinstance(msg.get("d"), str) else ""
+                detail = "".join(ch for ch in detail if ch.isprintable())[:200]
+                self.events.on_status(self, status, detail)
         elif t == "perm":
             self.permissions = sanitize_permissions(msg.get("perms"))
             self.events.on_permissions(self, dict(self.permissions))

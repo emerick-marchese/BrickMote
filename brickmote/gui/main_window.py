@@ -866,7 +866,7 @@ class MainWindow(QMainWindow):
         Returns False when it cannot be done automatically."""
         if updater.install_kind() != "windows-installed":
             return False
-        if self._updating:
+        if self._updating or getattr(self, "_updating_hidden", False):
             return True  # already on its way
         if self._busy():
             self._mandatory_pending = release
@@ -897,12 +897,11 @@ class MainWindow(QMainWindow):
         if not shown:
             # nobody is looking (started with Windows): the update service
             # downloads and installs it; BrickMote comes back by itself
+            requested = time.time()
             if updater.request_service_update():
                 record()
-                self._spawn_relauncher(release.version, minimized=True, window=False)
-                if self.tray:
-                    self.tray.showMessage("BrickMote", f"Mise à jour vers BrickMote {release.version}…")
-                QTimer.singleShot(1500, self._quit_for_update)  # the service waits for BrickMote to close
+                self._updating_hidden = True
+                self._start_handover(release, None, requested, visible=False)
                 return True
             return False
         # someone is looking: the whole window shows the progress, nothing else
@@ -937,20 +936,69 @@ class MainWindow(QMainWindow):
         ).add_done_callback(done)
 
     def _hand_over_update(self, path):
-        """Downloaded and verified: let the installer take over, then restart."""
+        """Downloaded and verified: let the update service take over. BrickMote
+        only closes once the service confirms it is ready to install."""
         release = self._release
-        self.update_overlay.stage("Installation de la mise à jour… BrickMote va redémarrer tout seul.")
+        self.update_overlay.stage("Préparation de l'installation…")
+        requested = time.time()
         if updater.request_service_update():
-            self._spawn_relauncher(release.version, minimized=False, window=True)
-            QTimer.singleShot(1500, self._quit_for_update)  # the service waits for BrickMote to close
+            self._start_handover(release, path, requested, visible=True)
+        else:
+            self._install_with_confirmation(path)
+
+    HANDOVER_SILENT_S = 90  # no news at all from the service
+    HANDOVER_MAX_S = 360  # the service is downloading / checking
+
+    def _start_handover(self, release, path, requested: float, visible: bool):
+        self._handover = {"release": release, "path": path, "since": requested, "visible": visible}
+        if not hasattr(self, "_handover_timer"):
+            self._handover_timer = QTimer(self, interval=500, timeout=self._check_handover)
+        self._handover_timer.start()
+
+    def _check_handover(self):
+        h = getattr(self, "_handover", None)
+        if h is None:
+            self._handover_timer.stop()
             return
+        release, visible = h["release"], h["visible"]
+        status = updater.read_status(not_before=h["since"] - 2)
+        waited = time.time() - h["since"]
+        state = status["state"] if status else ""
+        if state in ("ready", "installing") and status["version"] == release.version:
+            # the service has the update and waits for us to close: go
+            self._handover_timer.stop()
+            self._handover = None
+            self._spawn_relauncher(release.version, minimized=not visible, window=visible)
+            if visible:
+                self.update_overlay.stage("Installation de la mise à jour… BrickMote va redémarrer tout seul.")
+            elif self.tray:
+                self.tray.showMessage("BrickMote", f"Mise à jour vers BrickMote {release.version}…")
+            QTimer.singleShot(800, self._quit_for_update)
+            return
+        failed = state in ("postponed", "error", "uptodate")
+        too_long = waited > (self.HANDOVER_MAX_S if state in ("checking", "downloading") else self.HANDOVER_SILENT_S)
+        if not (failed or too_long):
+            return
+        self._handover_timer.stop()
+        self._handover = None
+        reason = (status or {}).get("detail") or ("le service de mise à jour ne répond pas" if not state else state)
+        logging.getLogger(__name__).warning("mise à jour %s par le service impossible : %s", release.version, reason)
+        if visible and h["path"] is not None:
+            # someone is here: Windows asks for confirmation once (UAC), then
+            # the installer restarts BrickMote itself
+            self._install_with_confirmation(h["path"])
+        else:
+            # nobody is here: BrickMote simply stays open (still reachable)
+            self._updating_hidden = False
+
+    def _install_with_confirmation(self, path):
+        self.update_overlay.stage("Windows va demander une confirmation pour installer la mise à jour…")
         try:
-            # installed before 1.0.9: the update task cannot be started from
-            # here; Windows asks for confirmation once (UAC), then relaunches
             updater.launch_installer_elevated(path)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - refused, cancelled...
             self.update_overlay.fail(f"L'installation n'a pas pu démarrer ({exc}).")
             return
+        self.update_overlay.stage("Installation de la mise à jour… BrickMote va redémarrer tout seul.")
         QTimer.singleShot(1000, self._quit_for_update)
 
     def _spawn_relauncher(self, version, minimized: bool, window: bool):

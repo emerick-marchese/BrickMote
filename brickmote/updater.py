@@ -29,6 +29,7 @@ import re
 import ssl
 import subprocess
 import sys
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -494,6 +495,34 @@ def _wait_for_release_check(attempts: int = 12, delay: float = 15.0) -> Optional
     return None
 
 
+def status_path() -> Path:
+    """Progress of the update service, for the application (Program Files:
+    only the service can write it, everyone can read it)."""
+    return Path(sys.executable).resolve().parent / "updates" / "status.json"
+
+
+def write_status(state: str, version: str = "", detail: str = "") -> None:
+    path = status_path()
+    data = json.dumps({"state": state, "version": version, "detail": detail[:300], "time": time.time()})
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(data, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("état de la mise à jour non écrit : %s", exc)
+
+
+def read_status(not_before: float = 0.0) -> Optional[dict]:
+    """The service's latest status, if written after ``not_before``."""
+    try:
+        data = json.loads(status_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("time"), (int, float)) or data["time"] < not_before:
+        return None
+    return {k: data.get(k) if isinstance(data.get(k), str) else "" for k in ("state", "version", "detail")}
+
+
 def run_update_service() -> int:
     """Entry point of the SYSTEM scheduled task (``--update-service``)."""
     if install_kind() != "windows-installed":
@@ -509,13 +538,18 @@ def run_update_service() -> int:
     try:
         for old in updates.glob("BrickMote-Setup-*.exe"):
             old.unlink(missing_ok=True)
+        write_status("checking")
         release = _wait_for_release_check()
         if release is None:
             log.info("BrickMote %s est à jour", __version__)
+            write_status("uptodate", __version__)
             return 0
+        write_status("downloading", release.version)
         name = asset_name(release.version, "windows-installed")
         prefetched = incoming_dir() / name  # downloaded by the application (progress bar)
         installer = download_verified(release, name, updates, prefetched=prefetched)
+        # ready: the application may close now (it waits for this before closing)
+        write_status("ready", release.version)
         for leftover in incoming_dir().glob("BrickMote-Setup-*"):
             try:
                 leftover.unlink()
@@ -527,11 +561,14 @@ def run_update_service() -> int:
             # unreachable. The application installs it itself when it starts
             # (mandatory update), which closes it and restarts it afterwards.
             log.info("BrickMote est déjà ouvert : mise à jour %s reportée", release.version)
+            write_status("postponed", release.version, "BrickMote est resté ouvert")
             return 0
         log.info("installation de la version %s (signature et empreinte vérifiées)", release.version)
         proc = _detached([str(installer), *_windows_installer_args(relaunch=False), f"/LOG={updates / 'install.log'}"])
         log.info("installateur lancé (pid %s)", getattr(proc, "pid", "?"))
+        write_status("installing", release.version)
         return 0
     except Exception as exc:  # noqa: BLE001 - never crash at boot; retry next boot
         log.warning("mise à jour impossible : %s", exc)
+        write_status("error", "", str(exc))
         return 1

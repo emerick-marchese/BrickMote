@@ -92,8 +92,8 @@ class Recorder(SessionEvents):
     def on_frame(self, s, fid, w, h, cursor, rects):
         self._put("frame", fid, w, h, cursor, rects)
 
-    def on_status(self, s, status):
-        self._put("status", status)
+    def on_status(self, s, status, detail=""):
+        self._put("status", status, detail)
 
     def on_cursors(self, s, system, pointers, local=False):
         self._put("cursors", system, pointers, local)
@@ -459,5 +459,21 @@ async def test_lock_screen_goes_through_the_system_helper(tmp_path, monkeypatch)
             break
         await asyncio.sleep(0.02)
     assert ("move", 300, 400) in FakeInjector.log, "back to the normal desktop"
+    await viewer.close()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_viewer_is_told_why_the_lock_screen_cannot_be_shown(tmp_path, monkeypatch):
+    import brickmote.host.session as host_mod
+    from brickmote.host.securedesk import SecureDeskError
+
+    class Unreachable(FakeSecure):
+        def grab(self, index):
+            raise SecureDeskError("assistant indisponible : canal introuvable")
+
+    monkeypatch.setattr(host_mod, "session_locked", lambda: True)
+    host, viewer, hrec, vrec, tasks = await make_sessions(tmp_path, secure_factory=Unreachable)
+    _, status, detail = await vrec.wait_for("status")
+    assert status == "locked" and "canal introuvable" in detail
     await viewer.close()
     await asyncio.gather(*tasks, return_exceptions=True)

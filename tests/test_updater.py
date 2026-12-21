@@ -354,3 +354,35 @@ def test_background_brickmote_processes_are_not_the_application(monkeypatch):
     assert not updater.app_running(), "the lock screen helper must not block updates"
     procs.append(types.SimpleNamespace(info={"pid": 13, "exe": exe, "cmdline": [exe, "--minimized"]}))
     assert updater.app_running()
+
+
+def test_service_status_is_shared_with_the_application(monkeypatch, tmp_path):
+    exe = tmp_path / "BrickMote.exe"
+    (tmp_path / "updates").mkdir()
+    monkeypatch.setattr(updater.sys, "executable", str(exe))
+    before = __import__("time").time() - 1
+    assert updater.read_status() is None
+    updater.write_status("ready", "9.9.9")
+    status = updater.read_status(not_before=before)
+    assert status == {"state": "ready", "version": "9.9.9", "detail": ""}
+    assert updater.read_status(not_before=before + 3600) is None, "an old status is ignored"
+    (tmp_path / "updates" / "status.json").write_text("{not json")
+    assert updater.read_status() is None
+
+
+def test_service_reports_each_step(monkeypatch, tmp_path):
+    monkeypatch.setattr(updater, "install_kind", lambda: "windows-installed")
+    monkeypatch.setattr(updater.sys, "executable", str(tmp_path / "BrickMote.exe"))
+    monkeypatch.setattr(updater, "_wait_for_release_check", lambda: Release("9.9.9", "v9.9.9", "x", {}))
+    monkeypatch.setattr(updater, "download_verified", lambda *a, **k: tmp_path / "setup.exe")
+    seen = []
+    real = updater.write_status
+    monkeypatch.setattr(updater, "write_status", lambda *a, **k: seen.append(a[0]) or real(*a, **k))
+    monkeypatch.setattr(updater, "wait_for_app_exit", lambda: True)
+    monkeypatch.setattr(updater.subprocess, "Popen", lambda *a, **k: None)
+    assert updater.run_update_service() == 0
+    assert seen == ["checking", "downloading", "ready", "installing"]
+    seen.clear()
+    monkeypatch.setattr(updater, "wait_for_app_exit", lambda: False)
+    updater.run_update_service()
+    assert seen[-1] == "postponed"

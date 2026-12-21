@@ -546,14 +546,15 @@ class ViewerWindow(QMainWindow):
         ),
     }
 
-    STATUS_BANNER = {
-        "uac": "Demande d'autorisation administrateur (UAC) : pour votre sécurité, elle se valide sur place.",
-    }
+    STATUS_BANNER: dict = {}
 
-    def _on_remote_status(self, session, status: str):
+    def _on_remote_status(self, session, status: str, detail: str = ""):
         # "secure": lock screen shown and controlled through BrickMote's system
         # helper, nothing to explain
-        self.screen.overlay = self.STATUS_TEXT.get(status)
+        overlay = self.STATUS_TEXT.get(status)
+        if overlay and detail:
+            overlay = (overlay[0], f"{overlay[1]}\n\nDétail : {detail}")
+        self.screen.overlay = overlay
         self.screen.status_banner = self.STATUS_BANNER.get(status, "")
         self.screen.update()
 

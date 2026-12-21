@@ -77,7 +77,7 @@ class SessionSignals(QObject):
     frame = Signal(object, int, int, object, object)  # session, w, h, cursor, [(x, y, QImage)]
     waiting = Signal(object, str)
     connect_result = Signal(object)  # concurrent.futures.Future of core.connect()
-    status = Signal(object, str)  # session, "ok" | "locked" | "unavailable"
+    status = Signal(object, str, str)  # session, "ok" | "locked" | "secure" | "uac" | "unavailable", detail
     cursors = Signal(object, object, object, bool)  # session, system (x, y) | None, [(color, x, y, name)], local priority
 
 
@@ -106,8 +106,8 @@ class QtSessionEvents(SessionEvents):
     def on_info(self, s, info):
         self.sig.info.emit(s, info)
 
-    def on_status(self, s, status):
-        self.sig.status.emit(s, status)
+    def on_status(self, s, status, detail=""):
+        self.sig.status.emit(s, status, detail or "")
 
     def on_cursors(self, s, system, pointers, local=False):
         self.sig.cursors.emit(s, system, pointers, bool(local))
